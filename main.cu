@@ -771,8 +771,8 @@ create_starting_objects(const unsigned long long random_offset) {
 
   // Generate quasirandom data for object scattering.
   curandGenerator_t generator;
-  check_curand(
-      curandCreateGenerator(&generator, CURAND_RNG_QUASI_SCRAMBLED_SOBOL32));
+  check_curand(curandCreateGeneratorHost(&generator,
+                                         CURAND_RNG_QUASI_SCRAMBLED_SOBOL32));
   check_curand(curandSetQuasiRandomGeneratorDimensions(generator,
                                                        QUASIRANDOM_DIMENSIONS));
   check_curand(curandSetGeneratorOffset(generator, random_offset));
