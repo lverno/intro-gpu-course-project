@@ -313,8 +313,10 @@ compute_blockwise_cell_slice_starts(const int *const cell_object_counts,
 // Takes the results of compute_blockwise_cell_slice_starts and combines them to
 // form the final data for the entire grid. The result is that each cell knows
 // which index into the object indices array it should store the objects it
-// contains. See the comment above for an example. This kernel is called with
-// only 1 block because it only has 256 values to scan.
+// contains. See the comment above for an example. There is only one value per
+// cell block (cell_block_count of them), which is few enough for a single block
+// to handle. Each thread sums a contiguous run of sums, then the 256 run totals
+// are scanned.
 __global__ void compute_cell_slice_starts(int *const block_sums,
                                           const unsigned cell_block_count,
                                           int *const cell_slice_starts) {
