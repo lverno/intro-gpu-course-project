@@ -223,15 +223,6 @@ __device__ int first_shared_cell(const float2 position_a,
 
 // --- Object grid kernels ---
 
-// Zeroes out the cell object counts. Called once per cell.
-__global__ void zero_cell_object_counts(int *const cell_object_counts) {
-  const int cell_idx = blockDim.x * blockIdx.x + threadIdx.x;
-  if (cell_idx >= CELL_COUNT)
-    return;
-
-  cell_object_counts[cell_idx] = 0;
-}
-
 // Populates the object grid cells with the number of objects they overlap.
 // Called once per object.
 __global__ void compute_cell_object_counts(const SimObject *const objects,
@@ -848,9 +839,9 @@ SimState create_simulation() {
 // Populates the grid data to allow efficient lookup of objects in physics
 // calculations.
 void build_object_grid(SimState &sim) {
-  // Clear the cell object counts.
-  zero_cell_object_counts<<<sim.cell_block_count, THREADS_PER_BLOCK>>>(
-      sim.cell_object_counts);
+  // Clear cell object counts.
+  check_cuda(cudaMemset(sim.cell_object_counts, 0,
+                        CELL_COUNT * sizeof(*sim.cell_object_counts)));
 
   // Compute the number of objects in each cell.
   compute_cell_object_counts<<<sim.object_block_count, THREADS_PER_BLOCK>>>(
