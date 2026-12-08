@@ -670,7 +670,7 @@ __global__ void physics_step(const SimObject *const objects_in,
 __global__ void draw_objects(const cudaSurfaceObject_t surface,
                              const SimObject *const objects,
                              const unsigned width, const unsigned height,
-                             const SimCamera &camera,
+                             const SimCamera camera,
                              const int *const cell_slice_starts,
                              const int *const cell_object_idxs) {
   const unsigned x = blockDim.x * blockIdx.x + threadIdx.x;
