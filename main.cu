@@ -37,17 +37,33 @@ constexpr float OBJECT_RADIUS = 8.0f;
 constexpr float PHYSICS_DT = 1.0f / 60.0f;
 constexpr float MAX_FRAME_TIME = 2.0f * PHYSICS_DT;
 
-constexpr float GRAVITY = 180.0f;
-constexpr float WALL_BOUNCE = 0.3f;
-constexpr float OBJECT_BOUNCE = 0.0f;
+constexpr float GRAVITY = 140.0f;
 
-// Add a very small amount of damping; this allows the objects to settle without
-// wiggling forever.
+// Minimum speed required before bouncing is applied.
+constexpr float BOUNCE_SPEED_THRESHOLD = 60.0f;
+constexpr float BOUNCINESS = 0.1f;
+
+// Apply a small amount of damping constantly, otherwise objects will never
+// settle.
 constexpr float DAMPING_PER_STEP = 0.999f;
+
+// Terminal velocity.
 constexpr float MAX_SPEED = 900.0f;
 
-// Limit the correction factor so tightly packed objects don't explode.
-constexpr float MAX_CORRECTION = 1.0f;
+// Prevents explosions when objects overlap deeply.
+constexpr float MAX_SEPARATION_PER_STEP = 0.2f;
+
+// Controls how intense the separation force is for overlapping objects.
+constexpr float SEPARATION_SPEED = 0.15f;
+constexpr float SEPARATION_TOLERANCE = 0.02f;
+
+// Prevents explosions when objects overlap deeply.
+constexpr float MAX_SEPARATION_SPEED = 25.0f;
+
+constexpr float FRICTION = 0.35f;
+
+// Higher values make collisions stop objects more harshly.
+constexpr float COLLISION_SHARE = 1.0f;
 
 // Threads per block for both kernels.
 constexpr unsigned THREADS_PER_BLOCK = 256;
@@ -91,151 +107,266 @@ struct SimState {
 
 // Clamps a value between a min and max value. std::clamp can't be called in
 // device code, so we implement it ourselves.
-__device__ float clamp(const float value, const float min, const float max) {
+__device__ float clampf(const float value, const float min, const float max) {
   return fminf(fmaxf(value, min), max);
+}
+
+// Dot product of a vector.
+__device__ float dot2(const float2 a, const float2 b) {
+  return a.x * b.x + a.y * b.y;
+}
+
+// Scale a vector by a scalar factor.
+__device__ float2 scale2(const float2 v, const float factor) {
+  return make_float2(v.x * factor, v.y * factor);
+}
+
+// Magnitude (length) of a vector.
+__device__ float magnitude2(const float2 v) { return sqrtf(dot2(v, v)); }
+
+// Determines whether two circles overlap, and computes the separation vector
+// and overlap depth.
+__device__ bool circles_overlap(const float2 position_a,
+                                const float2 position_b, const float radius_a,
+                                const float radius_b, float2 &separation,
+                                float &depth) {
+  const float dx = position_b.x - position_a.x;
+  const float dy = position_b.y - position_a.y;
+
+  const float radius_sum = radius_a + radius_b;
+  const float distance_squared = dx * dx + dy * dy;
+  if (distance_squared >= radius_sum * radius_sum)
+    return false;
+
+  const float distance = sqrtf(fmaxf(distance_squared, 1.0e-8f));
+
+  separation = make_float2(dx / distance, dy / distance);
+  depth = radius_sum - distance;
+
+  return true;
 }
 
 // --- Kernels ---
 
-// Called for each other object an object might collide with. Pushes obj_a out
-// of obj_b and computes its new velocity.
-__device__ void handle_object_collision(const float radius, float &x, float &y,
-                                        const SimBall &obj_b, float &vx,
-                                        float &vy) {
-  const float dx = obj_b.position.x - x;
-  const float dy = obj_b.position.y - y;
-
-  const float r = radius + obj_b.radius;
-  const float sqr_dist = dx * dx + dy * dy;
-
-  // Skip if the objects are too far apart or if they are just touching.
-  if (sqr_dist >= r * r || sqr_dist < 1.0e-6f)
+// Applies bounce and friction for an object colliding with the simulation
+// bounding walls.
+__device__ void apply_wall_collision(float2 &velocity,
+                                     const float2 separation) {
+  // If the object is already moving away from the wall, no need to apply
+  // bounce.
+  const float separation_factor = dot2(velocity, separation);
+  if (separation_factor >= 0.0f)
     return;
 
-  const float dist = sqrtf(sqr_dist);
-  const float nx = dx / dist;
-  const float ny = dy / dist;
-  const float overlap = r - dist;
+  // Do not apply bounce to slow moving objects, or they will never settle.
+  const float bounciness =
+      separation_factor < -BOUNCE_SPEED_THRESHOLD ? BOUNCINESS : 0.0f;
+  const float separation_change = -(1.0f + bounciness) * separation_factor;
 
-  // All objects have the same mass, so each object gets half of the correction.
-  x -= nx * overlap * 0.5f;
-  y -= ny * overlap * 0.5f;
+  velocity.x += separation.x * separation_change;
+  velocity.y += separation.y * separation_change;
 
-  // Calculate the speed of obj_b along the normal vector of the collision.
-  const float vn = (obj_b.velocity.x - vx) * nx + (obj_b.velocity.y - vy) * ny;
+  // Apply friction along the tangent vector.
+  const float2 tangent = make_float2(-separation.y, separation.x);
+  const float max_friction_change = FRICTION * separation_change;
+  const float friction_change = clampf(
+      -dot2(velocity, tangent), -max_friction_change, max_friction_change);
 
-  // Positive normal speed means the objects are already separating.
-  if (vn >= 0.0f)
-    return;
-
-  // Apply collision impulse plus bounce. Again, since all objects have equal
-  // mass, each object gets half of the impulse.
-  const float impulse = -(1.0f + OBJECT_BOUNCE) * vn * 0.5f;
-  vx -= nx * impulse;
-  vy -= ny * impulse;
+  velocity.x += tangent.x * friction_change;
+  velocity.y += tangent.y * friction_change;
 }
 
-// Called once for each object. Handles collision with the boundary walls.
-__device__ void handle_wall_collision(const SimBall &obj, float &x, float &y,
-                                      const float in_vx, const float in_vy,
-                                      float &vx, float &vy) {
-  const float r = obj.radius;
-  if (x < r) {
-    x = r;
-    if (in_vx < 0.0f)
-      vx = -in_vx * WALL_BOUNCE;
-  } else if (x > SIM_WIDTH - r) {
-    x = SIM_WIDTH - r;
-    if (in_vx > 0.0f)
-      vx = -in_vx * WALL_BOUNCE;
+// Checks if an object is hitting the wall, and applies bounce and friction if
+// so.
+__device__ void handle_wall_collision(float2 &position, float2 &velocity,
+                                      const float radius) {
+  if (position.x < radius) {
+    position.x = radius;
+    apply_wall_collision(velocity, make_float2(1.0f, 0.0f));
+  } else if (position.x > SIM_WIDTH - radius) {
+    position.x = SIM_WIDTH - radius;
+    apply_wall_collision(velocity, make_float2(-1.0f, 0.0f));
   }
-  if (y < r) {
-    y = r;
-    if (in_vy < 0.0f)
-      vy = -in_vy * WALL_BOUNCE;
-  } else if (y > SIM_HEIGHT - r) {
-    y = SIM_HEIGHT - r;
-    if (in_vy > 0.0f)
-      vy = -in_vy * WALL_BOUNCE;
+
+  if (position.y < radius) {
+    position.y = radius;
+    apply_wall_collision(velocity, make_float2(0.0f, 1.0f));
+  } else if (position.y > SIM_HEIGHT - radius) {
+    position.y = SIM_HEIGHT - radius;
+    apply_wall_collision(velocity, make_float2(0.0f, -1.0f));
   }
 }
 
-// Called each simulation step. Uses one thread per object.
+// Called each simulation step. Uses one thread per object. Uses the naive
+// O(n^2) algorithm to loop through every other object and perform physics
+// calculations.
 __global__ void step_sim(const SimBall *const objects_in,
                          SimBall *const objects_out,
                          const unsigned object_count, const float dt) {
-  const unsigned thread_index = blockDim.x * blockIdx.x + threadIdx.x;
-  if (thread_index >= object_count)
+  const unsigned object_index = blockDim.x * blockIdx.x + threadIdx.x;
+  if (object_index >= object_count)
     return;
 
-  SimBall obj_a = objects_in[thread_index];
-  const float start_x = obj_a.position.x;
-  const float start_y = obj_a.position.y;
+  SimBall object = objects_in[object_index];
 
-  // Accumulate position corrections as we loop over the other objects.
-  float new_x = start_x;
-  float new_y = start_y;
+  const float2 start_position = object.position;
 
-  float new_vx = obj_a.velocity.x;
-  float new_vy = obj_a.velocity.y;
+  float2 velocity = object.velocity;
 
+  // Velocity changes are accumulated over the loop. The collision velocity is
+  // caused by collisions, and the separation velocity is caused by objects
+  // overlapping.
+  float2 collision_velocity_change = make_float2(0.0f, 0.0f);
+  float2 separation_velocity_change = make_float2(0.0f, 0.0f);
+
+  int collision_count = 0;
+  float max_separation_speed = 0.0f;
+
+  // Naive O(n^2) neighbor search: check every other object in the simulation.
   for (unsigned i = 0; i < object_count; i++) {
-    if (i == thread_index)
+    if (i == object_index)
       continue;
 
-    handle_object_collision(obj_a.radius, new_x, new_y, objects_in[i], new_vx,
-                            new_vy);
+    const SimBall other = objects_in[i];
+
+    // Compute the separation vector and overlap depth if the objects
+    // overlap.
+    float2 separation;
+    float depth;
+    if (!circles_overlap(object.position, other.position, object.radius,
+                         other.radius, separation, depth))
+      continue;
+
+    // Adjust the position to separate the objects. Separations from
+    // multiple neighbors will combine with multiple loop iterations.
+    object.position.x -= 0.5f * separation.x * depth;
+    object.position.y -= 0.5f * separation.y * depth;
+
+    // Velocity in the direction of separation.
+    const float2 relative_velocity = make_float2(
+        other.velocity.x - velocity.x, other.velocity.y - velocity.y);
+    const float separation_speed = dot2(relative_velocity, separation);
+
+    // We want the separation to happen according to a factor of
+    // SEPARATION_SPEED.
+    const float wanted_separation_speed = fminf(
+        SEPARATION_SPEED * fmaxf(depth - SEPARATION_TOLERANCE, 0.0f) / dt,
+        MAX_SEPARATION_SPEED);
+
+    // If we are already separating, no need to apply friction or bounce.
+    if (separation_speed - wanted_separation_speed >= 0.0f)
+      continue;
+
+    // Accumulate collision counter and maximum separation speed.
+    collision_count++;
+    max_separation_speed =
+        fmaxf(max_separation_speed, wanted_separation_speed);
+
+    // Do not apply bounce to slow moving objects, or they will never
+    // settle.
+    const float bounciness =
+        separation_speed < -BOUNCE_SPEED_THRESHOLD ? BOUNCINESS : 0.0f;
+
+    // We assume both objects have equal mass, and therefore share half of
+    // the velocity change.
+    const float collision_change =
+        -(1.0f + bounciness) * separation_speed * 0.5f;
+    const float separation_change =
+        (1.0f + bounciness) * wanted_separation_speed * 0.5f;
+
+    collision_velocity_change.x -= separation.x * collision_change;
+    collision_velocity_change.y -= separation.y * collision_change;
+    separation_velocity_change.x -= separation.x * separation_change;
+    separation_velocity_change.y -= separation.y * separation_change;
+
+    // Apply friction along the tangent vector.
+    const float2 tangent = make_float2(-separation.y, separation.x);
+    const float max_friction_change = FRICTION * collision_change;
+    const float friction_change =
+        clampf(-0.5f * dot2(relative_velocity, tangent),
+               -max_friction_change, max_friction_change);
+
+    collision_velocity_change.x -= tangent.x * friction_change;
+    collision_velocity_change.y -= tangent.y * friction_change;
   }
 
-  // Prevent the correction from being too high, which would cause an explosion.
-  // If objects are deeply overlapping, the overlap will be corrected in
-  // multiple steps.
-  new_x = start_x + clamp(new_x - start_x, -MAX_CORRECTION, MAX_CORRECTION);
-  new_y = start_y + clamp(new_y - start_y, -MAX_CORRECTION, MAX_CORRECTION);
+  // If we collided with more than one other object, we need to scale down the
+  // collision velocity change by a factor of the number of objects. Otherwise a
+  // large number of collisions will result in an explosion. This also makes
+  // sense if you think about conservation of momentum.
+  if (collision_count > 1) {
+    const float share = COLLISION_SHARE / (float)collision_count;
+    collision_velocity_change = scale2(collision_velocity_change, share);
+  }
+
+  // On the other hand, for the separation speed, we don't divide by the number
+  // of objects. If we did, the pile would slowly compress down into a sheet at
+  // the bottom.
+  const float separation_speed = magnitude2(separation_velocity_change);
+
+  // Scale the separation velocity down to match the max separation speed if it
+  // exceeds it.
+  if (separation_speed > max_separation_speed && separation_speed > 1.0e-6f)
+    separation_velocity_change = scale2(
+        separation_velocity_change, max_separation_speed / separation_speed);
+
+  // Apply accumulated velocity changes.
+  velocity.x += collision_velocity_change.x + separation_velocity_change.x;
+  velocity.y += collision_velocity_change.y + separation_velocity_change.y;
+
+  // Apply the new position, but clamp the overall separation to prevent
+  // explosions.
+  object.position.x = start_position.x +
+                      clampf(object.position.x - start_position.x,
+                             -MAX_SEPARATION_PER_STEP, MAX_SEPARATION_PER_STEP);
+  object.position.y = start_position.y +
+                      clampf(object.position.y - start_position.y,
+                             -MAX_SEPARATION_PER_STEP, MAX_SEPARATION_PER_STEP);
 
   // Apply gravity and damping.
-  new_vy += GRAVITY * dt;
+  velocity.y += GRAVITY * dt;
 
-  new_vx *= DAMPING_PER_STEP;
-  new_vy *= DAMPING_PER_STEP;
+  // Damping factor is per step instead of per time, so we convert dt into
+  // steps.
+  const float damping = powf(DAMPING_PER_STEP, dt / PHYSICS_DT);
+  velocity.x *= damping;
+  velocity.y *= damping;
 
-  // Apply max speed (terminal velocity).
-  const float sqr_speed = new_vx * new_vx + new_vy * new_vy;
-  if (sqr_speed > MAX_SPEED * MAX_SPEED) {
-    const float scale = MAX_SPEED / sqrtf(sqr_speed);
-    new_vx *= scale;
-    new_vy *= scale;
-  }
+  // Apply speed limit (terminal velocity).
+  const float speed_squared = dot2(velocity, velocity);
+  if (speed_squared > MAX_SPEED * MAX_SPEED)
+    velocity = scale2(velocity, MAX_SPEED / sqrtf(speed_squared));
 
-  // Integrate position from new velocity.
-  new_x += new_vx * dt;
-  new_y += new_vy * dt;
+  // Calculate new position by integrating velocity.
+  float2 new_position = make_float2(object.position.x + velocity.x * dt,
+                                    object.position.y + velocity.y * dt);
 
-  // Calculate the new velocity based on how far the object actually moved.
-  float end_vx = (new_x - start_x) / dt;
-  float end_vy = (new_y - start_y) / dt;
+  // Calculate wall bounce and friction based on the object's velocity.
+  float2 wall_velocity = velocity;
+  handle_wall_collision(new_position, wall_velocity, object.radius);
 
-  // The arrival speed is the speed of the object after collisions and gravity
-  // have been calculated. However, if an object is sitting in the pile and we
-  // just used this velocity, gravity would continue driving it downwards,
-  // creating a squishing effect. To fix this, we use the velocity implied by
-  // the actual displacement (pushed speed). If that is larger, then the object
-  // is dominated by collisions rather than gravity, so we prevent collisions
-  // from adding speed to objects so that they settle down.
-  const float arrival_speed = sqrtf(new_vx * new_vx + new_vy * new_vy);
-  const float pushed_speed = sqrtf(end_vx * end_vx + end_vy * end_vy);
+  // Calculate the new velocity based on how far the object actually moved,
+  // after all collisions have been processed.
+  float2 actual_velocity = make_float2(
+      (new_position.x - start_position.x) / dt + (wall_velocity.x - velocity.x),
+      (new_position.y - start_position.y) / dt +
+          (wall_velocity.y - velocity.y));
 
-  if (pushed_speed > arrival_speed && pushed_speed > 1.0e-6f) {
-    const float scale = arrival_speed / pushed_speed;
-    end_vx *= scale;
-    end_vy *= scale;
-  }
+  // The intended speed is the computed speed based on collisions and gravity.
+  // The actual speed is what is implied by the object's actual movement. If the
+  // actual speed is greater than the intended speed, it means the object's
+  // movement was dominated by collisions, and therefore the object is in the
+  // pile and should settle down to avoid squashing and explosions. So we scale
+  // the velocity down.
+  const float intended_speed = magnitude2(velocity);
+  const float actual_speed = magnitude2(actual_velocity);
+  if (actual_speed > intended_speed && actual_speed > 1.0e-6f)
+    actual_velocity = scale2(actual_velocity, intended_speed / actual_speed);
 
-  handle_wall_collision(obj_a, new_x, new_y, new_vx, new_vy, end_vx, end_vy);
-
-  obj_a.position = make_float2(new_x, new_y);
-  obj_a.velocity = make_float2(end_vx, end_vy);
-  objects_out[thread_index] = obj_a;
+  // Apply the new values to the output buffer.
+  object.position = new_position;
+  object.velocity = actual_velocity;
+  objects_out[object_index] = object;
 }
 
 // Called each simulation step, one thread per output pixel. Draws objects by
