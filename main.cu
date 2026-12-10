@@ -1,7 +1,12 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <limits>
 #include <vector>
 
 #include <cuda_gl_interop.h>
@@ -27,7 +32,7 @@ constexpr char APPLICATION_NAME[] = "CUDA + Raylib Rigidbody Simulation";
 constexpr float SIM_WIDTH = 13600.0f;
 constexpr float SIM_HEIGHT = 7650.0f;
 
-constexpr unsigned OBJECT_COUNT = 1'000'000;
+constexpr unsigned DEFAULT_OBJECT_COUNT = 1'000'000;
 constexpr float OBJECT_RADIUS = 2.0f;
 constexpr float DOUBLE_RADIUS = 2.0f * OBJECT_RADIUS;
 
@@ -68,13 +73,19 @@ constexpr float CELL_SIZE = 8.0f;
 constexpr int GRID_WIDTH = (SIM_WIDTH + CELL_SIZE - 1.0f) / CELL_SIZE;
 constexpr int GRID_HEIGHT = (SIM_HEIGHT + CELL_SIZE - 1.0f) / CELL_SIZE;
 constexpr int CELL_COUNT = GRID_WIDTH * GRID_HEIGHT;
-constexpr int MAX_CELL_CAPACITY = 4 * (int)OBJECT_COUNT;
 
 // Launch argumment for kernels.
 constexpr unsigned THREADS_PER_BLOCK = 256;
 
 // Offset x, offset y.
 constexpr unsigned QUASIRANDOM_DIMENSIONS = 2;
+
+// --- Benchmark settings ---
+
+constexpr char BENCHMARK_VERSION_NAME[] = "main";
+constexpr char BENCHMARK_OUTPUT_PATH[] = "output.csv";
+constexpr int BENCHMARK_WARMUP_FRAMES = 60;
+constexpr int BENCHMARK_MEASURE_FRAMES = 240;
 
 // --- Data structures ---
 
@@ -100,6 +111,8 @@ struct SimTexture {
 
 // Represents the state of the simulation. Buffers allocated on the GPU.
 struct SimState {
+  unsigned object_count;
+
   // Double buffer to store object states across simulation steps.
   SimObject *objects_a;
   SimObject *objects_b;
@@ -108,6 +121,9 @@ struct SimState {
   // kernels that operate on object grid cells.
   unsigned object_block_count;
   unsigned cell_block_count;
+
+  // Maximum number of object indices stored in the object grid.
+  int max_cell_capacity;
 
   // Random sobol offset for initial object placement.
   unsigned long long random_offset;
@@ -310,7 +326,8 @@ compute_blockwise_cell_slice_starts(const int *const cell_object_counts,
 // are scanned.
 __global__ void compute_cell_slice_starts(int *const block_sums,
                                           const unsigned cell_block_count,
-                                          int *const cell_slice_starts) {
+                                          int *const cell_slice_starts,
+                                          const int max_cell_capacity) {
   // We are doing another parallel sum, so we use shared memory again.
   __shared__ int block_shared[THREADS_PER_BLOCK];
 
@@ -366,7 +383,7 @@ __global__ void compute_cell_slice_starts(int *const block_sums,
   // grid.
   if (t_idx == (int)THREADS_PER_BLOCK - 1) {
     const int total = block_shared[THREADS_PER_BLOCK - 1];
-    cell_slice_starts[CELL_COUNT] = min(total, MAX_CELL_CAPACITY);
+    cell_slice_starts[CELL_COUNT] = min(total, max_cell_capacity);
   }
 }
 
@@ -759,8 +776,9 @@ SimCamera setup_camera() {
 // Returns a vector of initialized sim objects randomly scattered in a grid-like
 // pattern.
 std::vector<SimObject>
-create_starting_objects(const unsigned long long random_offset) {
-  std::vector<float> points(QUASIRANDOM_DIMENSIONS * OBJECT_COUNT);
+create_starting_objects(const unsigned long long random_offset,
+                        const unsigned object_count) {
+  std::vector<float> points(QUASIRANDOM_DIMENSIONS * object_count);
 
   // Generate quasirandom data for object scattering.
   curandGenerator_t generator;
@@ -770,25 +788,25 @@ create_starting_objects(const unsigned long long random_offset) {
                                                        QUASIRANDOM_DIMENSIONS));
   check_curand(curandSetGeneratorOffset(generator, random_offset));
   check_curand(curandGenerateUniform(generator, points.data(),
-                                     QUASIRANDOM_DIMENSIONS * OBJECT_COUNT));
+                                     QUASIRANDOM_DIMENSIONS * object_count));
   check_curand(curandDestroyGenerator(generator));
 
   // The random data is formatted in a non-interleaved way.
   const float *offsets_x = points.data();
-  const float *offsets_y = points.data() + OBJECT_COUNT;
+  const float *offsets_y = points.data() + object_count;
 
   // Create a grid of objects and use the quasirandom values to offset them.
   const unsigned grid_cols =
-      std::sqrt(OBJECT_COUNT * SIM_WIDTH / SIM_HEIGHT) + 0.5f;
-  const unsigned grid_rows = ceil_div(OBJECT_COUNT, grid_cols);
+      std::sqrt(object_count * SIM_WIDTH / SIM_HEIGHT) + 0.5f;
+  const unsigned grid_rows = ceil_div(object_count, grid_cols);
   const float cell_width = SIM_WIDTH / grid_cols;
   const float cell_height = SIM_HEIGHT / grid_rows;
   // Maintain a small gap between neighboring objects.
   const float gap_x = std::max(cell_width - DOUBLE_RADIUS - 0.5f, 0.0f);
   const float gap_y = std::max(cell_height - DOUBLE_RADIUS - 0.5f, 0.0f);
 
-  std::vector<SimObject> objects(OBJECT_COUNT);
-  for (unsigned i = 0; i < OBJECT_COUNT; i++) {
+  std::vector<SimObject> objects(object_count);
+  for (unsigned i = 0; i < object_count; i++) {
     const float x =
         ((i % grid_cols) + 0.5f) * cell_width + (offsets_x[i] - 0.5f) * gap_x;
     const float y =
@@ -806,18 +824,21 @@ create_starting_objects(const unsigned long long random_offset) {
 
 // Creates the initial state of the simulation with randomly scattered starting
 // objects allocated on the GPU with a double buffer.
-SimState create_simulation() {
+SimState create_simulation(const unsigned object_count) {
   SimState sim;
-  sim.object_block_count = ceil_div(OBJECT_COUNT, THREADS_PER_BLOCK);
+  sim.object_count = object_count;
+  sim.object_block_count = ceil_div(object_count, THREADS_PER_BLOCK);
   sim.random_offset = 0;
   sim.cell_block_count = ceil_div(CELL_COUNT, THREADS_PER_BLOCK);
+  sim.max_cell_capacity = 4 * (int)object_count;
 
-  std::vector<SimObject> objects = create_starting_objects(sim.random_offset);
+  std::vector<SimObject> objects =
+      create_starting_objects(sim.random_offset, object_count);
 
-  check_cuda(cudaMalloc(&sim.objects_a, OBJECT_COUNT * sizeof(*sim.objects_a)));
-  check_cuda(cudaMalloc(&sim.objects_b, OBJECT_COUNT * sizeof(*sim.objects_b)));
+  check_cuda(cudaMalloc(&sim.objects_a, object_count * sizeof(*sim.objects_a)));
+  check_cuda(cudaMalloc(&sim.objects_b, object_count * sizeof(*sim.objects_b)));
   check_cuda(cudaMemcpy(sim.objects_a, objects.data(),
-                        OBJECT_COUNT * sizeof(*sim.objects_a),
+                        object_count * sizeof(*sim.objects_a),
                         cudaMemcpyHostToDevice));
 
   // We no longer need the object data allocated on the host, so free it.
@@ -830,7 +851,7 @@ SimState create_simulation() {
       cudaMalloc(&sim.cell_slice_starts, (CELL_COUNT + 1) * sizeof(int)));
   check_cuda(cudaMalloc(&sim.cell_next_slot, CELL_COUNT * sizeof(int)));
   check_cuda(
-      cudaMalloc(&sim.cell_object_idxs, MAX_CELL_CAPACITY * sizeof(int)));
+      cudaMalloc(&sim.cell_object_idxs, sim.max_cell_capacity * sizeof(int)));
   check_cuda(cudaMalloc(&sim.block_sums, sim.cell_block_count * sizeof(int)));
 
   return sim;
@@ -845,7 +866,7 @@ void build_object_grid(SimState &sim) {
 
   // Compute the number of objects in each cell.
   compute_cell_object_counts<<<sim.object_block_count, THREADS_PER_BLOCK>>>(
-      sim.objects_a, OBJECT_COUNT, sim.cell_object_counts);
+      sim.objects_a, sim.object_count, sim.cell_object_counts);
 
   // Compute the cell data indices using shared memory, block by block.
   compute_blockwise_cell_slice_starts<<<sim.cell_block_count,
@@ -854,7 +875,8 @@ void build_object_grid(SimState &sim) {
 
   // Combine previous results to get final cell data indices.
   compute_cell_slice_starts<<<1, THREADS_PER_BLOCK>>>(
-      sim.block_sums, sim.cell_block_count, sim.cell_slice_starts);
+      sim.block_sums, sim.cell_block_count, sim.cell_slice_starts,
+      sim.max_cell_capacity);
 
   // Apply the previously calculated results to the cell_slice_starts array, as
   // well as initializing the cells' next slot indices.
@@ -863,8 +885,8 @@ void build_object_grid(SimState &sim) {
 
   // Finally, place the object indices in their containing cells' slices.
   fill_cell_object_idxs<<<sim.object_block_count, THREADS_PER_BLOCK>>>(
-      sim.objects_a, OBJECT_COUNT, sim.cell_slice_starts, sim.cell_next_slot,
-      sim.cell_object_idxs);
+      sim.objects_a, sim.object_count, sim.cell_slice_starts,
+      sim.cell_next_slot, sim.cell_object_idxs);
 
   check_cuda(cudaGetLastError());
 }
@@ -872,21 +894,26 @@ void build_object_grid(SimState &sim) {
 // Resets the simulation to its starting state (but with a new random offset for
 // object placement). Called when the R key is pressed.
 void reset_simulation(SimState &sim) {
-  sim.random_offset += QUASIRANDOM_DIMENSIONS * OBJECT_COUNT;
+  sim.random_offset += QUASIRANDOM_DIMENSIONS * sim.object_count;
 
   const std::vector<SimObject> objects =
-      create_starting_objects(sim.random_offset);
+      create_starting_objects(sim.random_offset, sim.object_count);
   check_cuda(cudaMemcpy(sim.objects_a, objects.data(),
-                        OBJECT_COUNT * sizeof(*sim.objects_a),
+                        sim.object_count * sizeof(*sim.objects_a),
                         cudaMemcpyHostToDevice));
 }
 
+// Counts physics steps so benchmark mode can report how much simulation ran.
+static unsigned benchmark_physics_steps = 0;
+
 // Runs one physics step, rebuilding the object grid data and moving objects.
 void step_simulation(SimState &sim) {
+  benchmark_physics_steps++;
+
   build_object_grid(sim);
 
   physics_step<<<sim.object_block_count, THREADS_PER_BLOCK>>>(
-      sim.objects_a, sim.objects_b, OBJECT_COUNT, TIME_STEP,
+      sim.objects_a, sim.objects_b, sim.object_count, TIME_STEP,
       sim.cell_slice_starts, sim.cell_object_idxs);
   check_cuda(cudaGetLastError());
 
@@ -982,10 +1009,10 @@ void draw_simulation(SimTexture &target, const SimState &sim,
 }
 
 // Called each frame. Draws the text in the top left.
-void draw_hud() {
+void draw_hud(const unsigned object_count) {
   DrawText(APPLICATION_NAME, 12, 12, 20, RAYWHITE);
   DrawText(TextFormat("%u objects - drag to pan, scroll to zoom, R to reset",
-                      OBJECT_COUNT),
+                      object_count),
            12, 36, 16, LIGHTGRAY);
   DrawText(TextFormat("%i FPS", GetFPS()), 12, 58, 16, LIGHTGRAY);
 }
@@ -1045,12 +1072,95 @@ void frame(Vector2 &last_mouse_pos, SimCamera &camera, double &unsimulated_time,
   ClearBackground(BLACK);
 
   draw_simulation(target, sim, camera);
-  draw_hud();
+  draw_hud(sim.object_count);
 
   EndDrawing();
 }
 
-int main() {
+// Adds one row of benchmark data to the output file.
+bool add_benchmark_data(const unsigned object_count, const int width,
+                        const int height, const SimCamera &camera,
+                        const double seconds, const unsigned physics_steps) {
+  // Check if benchmark output file is empty.
+  std::ifstream file_test(BENCHMARK_OUTPUT_PATH);
+  const bool is_empty =
+      !(file_test.good() && file_test.peek() != std::char_traits<char>::eof());
+  file_test.close();
+
+  std::ofstream file(BENCHMARK_OUTPUT_PATH, std::ios::app);
+  if (!file) {
+    std::fprintf(stderr, "error: could not open %s for writing\n",
+                 BENCHMARK_OUTPUT_PATH);
+    return false;
+  }
+
+  // CSV header row.
+  if (is_empty) {
+    file << "version,object_count,window_width,window_height,camera_x,"
+            "camera_y,camera_zoom,warmup_frames,measured_frames,"
+            "elapsed_seconds,physics_steps,physics_steps_per_second,"
+            "average_fps,average_frame_ms,sim_width,sim_height,"
+            "object_radius\n";
+  }
+
+  // Write benchmark data.
+  file << BENCHMARK_VERSION_NAME << ',' << object_count << ',' << width << ','
+       << height << ',' << std::fixed << std::setprecision(6) << camera.x << ','
+       << camera.y << ',' << camera.zoom << ',' << BENCHMARK_WARMUP_FRAMES
+       << ',' << BENCHMARK_MEASURE_FRAMES << ',' << seconds << ','
+       << physics_steps << ',';
+  if (seconds > 0.0) {
+    file << (physics_steps / seconds) << ','
+         << (BENCHMARK_MEASURE_FRAMES / seconds) << ','
+         << (1000.0 * seconds / BENCHMARK_MEASURE_FRAMES);
+  } else {
+    file << "0,0,0";
+  }
+
+  file << ',' << SIM_WIDTH << ',' << SIM_HEIGHT << ',' << OBJECT_RADIUS << '\n';
+
+  return true;
+}
+
+// Prints program usage.
+void print_usage(const char *program) {
+  std::fprintf(stderr, "usage: %s [object_count] [--benchmark]\n", program);
+}
+
+// Parse arguments (object count and benchmark flag).
+bool parse_args(const int argc, char **argv, unsigned &object_count,
+                bool &do_benchmark) {
+  int arg = 1;
+  if (arg < argc && std::strncmp(argv[arg], "--", 2) != 0) {
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(argv[arg], &end, 10);
+    if (end == argv[arg] || *end != '\0' || parsed == 0 ||
+        parsed > std::numeric_limits<unsigned>::max()) {
+      std::fprintf(stderr, "error: invalid object count '%s'\n", argv[arg]);
+      print_usage(argv[0]);
+      return false;
+    }
+    object_count = (unsigned)parsed;
+    arg++;
+  }
+  if (arg < argc && std::strcmp(argv[arg], "--benchmark") == 0) {
+    do_benchmark = true;
+    arg++;
+  }
+  if (arg != argc) {
+    print_usage(argv[0]);
+    return false;
+  }
+
+  return true;
+}
+
+int main(int argc, char **argv) {
+  unsigned object_count = DEFAULT_OBJECT_COUNT;
+  bool do_benchmark = false;
+  if (!parse_args(argc, argv, object_count, do_benchmark))
+    return 1;
+
   SetConfigFlags(FLAG_WINDOW_RESIZABLE);
   InitWindow(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT, APPLICATION_NAME);
 
@@ -1067,20 +1177,62 @@ int main() {
   create_texture(texture, INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT);
 
   // Create initial simulation state on the GPU.
-  SimState sim = create_simulation();
+  SimState sim = create_simulation(object_count);
 
   // State for each frame.
   SimCamera camera = setup_camera();
   Vector2 last_mouse_pos = GetMousePosition();
   double unsimulated_time = 0.0;
 
+  if (do_benchmark) {
+    // Keep benchmark conditions the same across all runs.
+    SetTargetFPS(0);
+    camera.x = 0.0f;
+    camera.y = 0.0f;
+  }
+
+  int benchmark_frame = 0;
+  bool benchmark_timing = false;
+  bool benchmark_done = false;
+  std::chrono::steady_clock::time_point benchmark_start;
+  double benchmark_seconds = 0.0;
+
   // Main window loop.
   while (!WindowShouldClose()) {
     frame(last_mouse_pos, camera, unsimulated_time, texture, sim);
+
+    if (!do_benchmark)
+      continue;
+
+    benchmark_frame++;
+    if (!benchmark_timing && benchmark_frame >= BENCHMARK_WARMUP_FRAMES) {
+      check_cuda(cudaDeviceSynchronize());
+      benchmark_physics_steps = 0;
+      benchmark_start = std::chrono::steady_clock::now();
+      benchmark_timing = true;
+    } else if (benchmark_timing &&
+               benchmark_frame >=
+                   BENCHMARK_WARMUP_FRAMES + BENCHMARK_MEASURE_FRAMES) {
+      check_cuda(cudaDeviceSynchronize());
+      benchmark_seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        benchmark_start)
+              .count();
+      benchmark_done = true;
+      break;
+    }
+  }
+
+  int exit_code = 0;
+  if (do_benchmark && benchmark_done) {
+    if (!add_benchmark_data(object_count, GetScreenWidth(), GetScreenHeight(),
+                            camera, benchmark_seconds, benchmark_physics_steps))
+      exit_code = 1;
   }
 
   destroy_texture(texture);
   destroy_simulation(sim);
 
   CloseWindow();
+  return exit_code;
 }
