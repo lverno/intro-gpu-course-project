@@ -30,11 +30,11 @@ constexpr char APPLICATION_NAME[] = "CUDA + Raylib Rigidbody Simulation";
 
 // --- Simulation settings ---
 
-constexpr float SIM_WIDTH = 2400.0f;
-constexpr float SIM_HEIGHT = 1350.0f;
+constexpr float SIM_WIDTH = 13600.0f;
+constexpr float SIM_HEIGHT = 7650.0f;
 
 constexpr unsigned DEFAULT_OBJECT_COUNT = 3000;
-constexpr float OBJECT_RADIUS = 8.0f;
+constexpr float OBJECT_RADIUS = 2.0f;
 
 // Run the physics steps at a fixed rate. If a frame takes longer than one
 // physics step, allow it to run at most 2 steps to catch up. If we allowed
@@ -42,7 +42,7 @@ constexpr float OBJECT_RADIUS = 8.0f;
 constexpr float PHYSICS_DT = 1.0f / 60.0f;
 constexpr float MAX_FRAME_TIME = 2.0f * PHYSICS_DT;
 
-constexpr float GRAVITY = 140.0f;
+constexpr float GRAVITY = 40.0f;
 
 // Minimum speed required before bouncing is applied.
 constexpr float BOUNCE_SPEED_THRESHOLD = 60.0f;
