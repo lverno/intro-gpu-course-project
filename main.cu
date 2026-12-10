@@ -1,7 +1,12 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <limits>
 #include <vector>
 
 #include <cuda_gl_interop.h>
@@ -28,7 +33,7 @@ constexpr char APPLICATION_NAME[] = "CUDA + Raylib Rigidbody Simulation";
 constexpr float SIM_WIDTH = 2400.0f;
 constexpr float SIM_HEIGHT = 1350.0f;
 
-constexpr unsigned OBJECT_COUNT = 3000;
+constexpr unsigned DEFAULT_OBJECT_COUNT = 3000;
 constexpr float OBJECT_RADIUS = 8.0f;
 
 // Run the physics steps at a fixed rate. If a frame takes longer than one
@@ -71,6 +76,13 @@ constexpr unsigned THREADS_PER_BLOCK = 256;
 // X offset, Y offset, red, green, and blue color.
 constexpr unsigned QUASIRANDOM_DIMENSIONS = 5;
 
+// --- Benchmark settings ---
+
+constexpr char BENCHMARK_VERSION_NAME[] = "slow";
+constexpr char BENCHMARK_OUTPUT_PATH[] = "output.csv";
+constexpr int BENCHMARK_WARMUP_FRAMES = 60;
+constexpr int BENCHMARK_MEASURE_FRAMES = 240;
+
 // --- Data structures ---
 
 // Represents the state of the application's 2D camera, which allows the user to
@@ -97,6 +109,7 @@ struct RenderTarget {
 
 // Represents the state of the simulation.
 struct SimState {
+  unsigned object_count;
   SimBall *buf_a;
   SimBall *buf_b;
   unsigned block_count;
@@ -243,15 +256,15 @@ __global__ void step_sim(const SimBall *const objects_in,
     object.position.y -= 0.5f * separation.y * depth;
 
     // Velocity in the direction of separation.
-    const float2 relative_velocity = make_float2(
-        other.velocity.x - velocity.x, other.velocity.y - velocity.y);
+    const float2 relative_velocity = make_float2(other.velocity.x - velocity.x,
+                                                 other.velocity.y - velocity.y);
     const float separation_speed = dot2(relative_velocity, separation);
 
     // We want the separation to happen according to a factor of
     // SEPARATION_SPEED.
-    const float wanted_separation_speed = fminf(
-        SEPARATION_SPEED * fmaxf(depth - SEPARATION_TOLERANCE, 0.0f) / dt,
-        MAX_SEPARATION_SPEED);
+    const float wanted_separation_speed =
+        fminf(SEPARATION_SPEED * fmaxf(depth - SEPARATION_TOLERANCE, 0.0f) / dt,
+              MAX_SEPARATION_SPEED);
 
     // If we are already separating, no need to apply friction or bounce.
     if (separation_speed - wanted_separation_speed >= 0.0f)
@@ -259,8 +272,7 @@ __global__ void step_sim(const SimBall *const objects_in,
 
     // Accumulate collision counter and maximum separation speed.
     collision_count++;
-    max_separation_speed =
-        fmaxf(max_separation_speed, wanted_separation_speed);
+    max_separation_speed = fmaxf(max_separation_speed, wanted_separation_speed);
 
     // Do not apply bounce to slow moving objects, or they will never
     // settle.
@@ -283,8 +295,8 @@ __global__ void step_sim(const SimBall *const objects_in,
     const float2 tangent = make_float2(-separation.y, separation.x);
     const float max_friction_change = FRICTION * collision_change;
     const float friction_change =
-        clampf(-0.5f * dot2(relative_velocity, tangent),
-               -max_friction_change, max_friction_change);
+        clampf(-0.5f * dot2(relative_velocity, tangent), -max_friction_change,
+               max_friction_change);
 
     collision_velocity_change.x -= tangent.x * friction_change;
     collision_velocity_change.y -= tangent.y * friction_change;
@@ -378,7 +390,8 @@ __global__ void step_sim(const SimBall *const objects_in,
 // and does not blow up in complexity the way meshes would if millions needed to
 // be drawn.
 __global__ void draw_objects(const cudaSurfaceObject_t surface,
-                             const SimBall *const objects, const unsigned width,
+                             const SimBall *const objects,
+                             const unsigned object_count, const unsigned width,
                              const unsigned height, const SimCamera &camera) {
   const unsigned x = blockDim.x * blockIdx.x + threadIdx.x;
   const unsigned y = blockDim.y * blockIdx.y + threadIdx.y;
@@ -407,7 +420,7 @@ __global__ void draw_objects(const cudaSurfaceObject_t surface,
       inWorld ? inside_color : (inFrame ? wall_color : outside_color);
 
   if (inWorld) {
-    for (unsigned i = 0; i < OBJECT_COUNT; i++) {
+    for (unsigned i = 0; i < object_count; i++) {
       const SimBall obj = objects[i];
       const float dx = px - obj.position.x;
       const float dy = py - obj.position.y;
@@ -471,8 +484,9 @@ SimCamera setup_camera() {
 // Creates a quasirandom distribution of objects inside the simulation
 // boundaries.
 std::vector<SimBall>
-fill_objects_quasirandom(const unsigned long long rng_offset) {
-  std::vector<float> points(QUASIRANDOM_DIMENSIONS * OBJECT_COUNT);
+fill_objects_quasirandom(const unsigned long long rng_offset,
+                         const unsigned object_count) {
+  std::vector<float> points(QUASIRANDOM_DIMENSIONS * object_count);
 
   // Generate quasirandom data of the correct dimensions.
   curandGenerator_t generator;
@@ -482,21 +496,21 @@ fill_objects_quasirandom(const unsigned long long rng_offset) {
                                                        QUASIRANDOM_DIMENSIONS));
   check_curand(curandSetGeneratorOffset(generator, rng_offset));
   check_curand(curandGenerateUniform(generator, points.data(),
-                                     QUASIRANDOM_DIMENSIONS * OBJECT_COUNT));
+                                     QUASIRANDOM_DIMENSIONS * object_count));
   check_curand(curandDestroyGenerator(generator));
 
   // The data is laid out contiguously with each dimension together.
   const float *offset_x = points.data();
-  const float *offset_y = points.data() + OBJECT_COUNT;
-  const float *color_r = points.data() + 2 * OBJECT_COUNT;
-  const float *color_g = points.data() + 3 * OBJECT_COUNT;
-  const float *color_b = points.data() + 4 * OBJECT_COUNT;
+  const float *offset_y = points.data() + object_count;
+  const float *color_r = points.data() + 2 * object_count;
+  const float *color_g = points.data() + 3 * object_count;
+  const float *color_b = points.data() + 4 * object_count;
 
   // Use the quasirandom data to nudge the points off of their grid lines. If we
   // just used pure quasirandom points then some objects would overlap.
   const unsigned grid_cols =
-      std::sqrt(OBJECT_COUNT * SIM_WIDTH / SIM_HEIGHT) + 0.5f;
-  const unsigned grid_rows = ceil_div(OBJECT_COUNT, grid_cols);
+      std::sqrt(object_count * SIM_WIDTH / SIM_HEIGHT) + 0.5f;
+  const unsigned grid_rows = ceil_div(object_count, grid_cols);
   const float cell_width = SIM_WIDTH / grid_cols;
   const float cell_height = SIM_HEIGHT / grid_rows;
 
@@ -504,8 +518,8 @@ fill_objects_quasirandom(const unsigned long long rng_offset) {
   const float gap_x = std::max(cell_width - 2.0f * OBJECT_RADIUS - 0.5f, 0.0f);
   const float gap_y = std::max(cell_height - 2.0f * OBJECT_RADIUS - 0.5f, 0.0f);
 
-  std::vector<SimBall> objects(OBJECT_COUNT);
-  for (unsigned i = 0; i < OBJECT_COUNT; i++) {
+  std::vector<SimBall> objects(object_count);
+  for (unsigned i = 0; i < object_count; i++) {
     const float x =
         ((i % grid_cols) + 0.5f) * cell_width + (offset_x[i] - 0.5f) * gap_x;
     const float y =
@@ -526,17 +540,19 @@ fill_objects_quasirandom(const unsigned long long rng_offset) {
 
 // Initializes the simulation state and copies data to the GPU using a double
 // buffer.
-SimState create_simulation() {
+SimState create_simulation(const unsigned object_count) {
   SimState sim;
-  sim.block_count = ceil_div(OBJECT_COUNT, THREADS_PER_BLOCK);
+  sim.object_count = object_count;
+  sim.block_count = ceil_div(object_count, THREADS_PER_BLOCK);
   sim.rng_offset = 0;
 
-  std::vector<SimBall> objects = fill_objects_quasirandom(sim.rng_offset);
+  std::vector<SimBall> objects =
+      fill_objects_quasirandom(sim.rng_offset, object_count);
 
-  check_cuda(cudaMalloc(&sim.buf_a, OBJECT_COUNT * sizeof(*sim.buf_a)));
-  check_cuda(cudaMalloc(&sim.buf_b, OBJECT_COUNT * sizeof(*sim.buf_b)));
+  check_cuda(cudaMalloc(&sim.buf_a, object_count * sizeof(*sim.buf_a)));
+  check_cuda(cudaMalloc(&sim.buf_b, object_count * sizeof(*sim.buf_b)));
   check_cuda(cudaMemcpy(sim.buf_a, objects.data(),
-                        OBJECT_COUNT * sizeof(*sim.buf_a),
+                        object_count * sizeof(*sim.buf_a),
                         cudaMemcpyHostToDevice));
 
   return sim;
@@ -545,18 +561,24 @@ SimState create_simulation() {
 // Resets the simulation state, but creates a new RNG offset to randomize object
 // positions.
 void reset_simulation(SimState &sim) {
-  sim.rng_offset += QUASIRANDOM_DIMENSIONS * OBJECT_COUNT;
+  sim.rng_offset += QUASIRANDOM_DIMENSIONS * sim.object_count;
 
-  const std::vector<SimBall> objects = fill_objects_quasirandom(sim.rng_offset);
+  const std::vector<SimBall> objects =
+      fill_objects_quasirandom(sim.rng_offset, sim.object_count);
   check_cuda(cudaMemcpy(sim.buf_a, objects.data(),
-                        OBJECT_COUNT * sizeof(*sim.buf_a),
+                        sim.object_count * sizeof(*sim.buf_a),
                         cudaMemcpyHostToDevice));
 }
 
+// Counts how many physics steps occurred for benchmarking.
+static unsigned benchmark_physics_steps = 0;
+
 // Runs one physics step.
 void step_simulation(SimState &sim) {
-  step_sim<<<sim.block_count, THREADS_PER_BLOCK>>>(sim.buf_a, sim.buf_b,
-                                                   OBJECT_COUNT, PHYSICS_DT);
+  benchmark_physics_steps++;
+
+  step_sim<<<sim.block_count, THREADS_PER_BLOCK>>>(
+      sim.buf_a, sim.buf_b, sim.object_count, PHYSICS_DT);
   check_cuda(cudaGetLastError());
   std::swap(sim.buf_a, sim.buf_b);
 }
@@ -611,7 +633,7 @@ void handle_camera(Vector2 &last_mouse_pos, SimCamera &camera) {
 // Called each frame. Uses CUDA OpenGL interop to draw to a Raylib texture, then
 // uses Raylib to render the texture.
 void draw_simulation(RenderTarget &target, const SimBall *const objects,
-                     const SimCamera &camera) {
+                     const unsigned object_count, const SimCamera &camera) {
   check_cuda(cudaGraphicsMapResources(1, &target.resource, 0));
 
   cudaArray_t array;
@@ -630,8 +652,8 @@ void draw_simulation(RenderTarget &target, const SimBall *const objects,
   const dim3 block(16, 16);
   const dim3 grid(ceil_div(target.width, block.x),
                   ceil_div(target.height, block.y));
-  draw_objects<<<grid, block>>>(surface, objects, target.width, target.height,
-                                camera);
+  draw_objects<<<grid, block>>>(surface, objects, object_count, target.width,
+                                target.height, camera);
   check_cuda(cudaGetLastError());
 
   check_cuda(cudaGraphicsUnmapResources(1, &target.resource, 0));
@@ -642,10 +664,10 @@ void draw_simulation(RenderTarget &target, const SimBall *const objects,
 }
 
 // Called each frame. Draws the text in the top left.
-void draw_hud() {
+void draw_hud(const unsigned object_count) {
   DrawText(APPLICATION_NAME, 12, 12, 20, RAYWHITE);
   DrawText(TextFormat("%u objects - drag to pan, scroll to zoom, R to reset",
-                      OBJECT_COUNT),
+                      object_count),
            12, 36, 16, LIGHTGRAY);
   DrawText(TextFormat("%i FPS", GetFPS()), 12, 58, 16, LIGHTGRAY);
 }
@@ -701,13 +723,96 @@ void frame(Vector2 &last_mouse_pos, SimCamera &camera, double &unsimulated_time,
 
   ClearBackground(BLACK);
 
-  draw_simulation(target, sim.buf_a, camera);
-  draw_hud();
+  draw_simulation(target, sim.buf_a, sim.object_count, camera);
+  draw_hud(sim.object_count);
 
   EndDrawing();
 }
 
-int main() {
+// Adds one row of benchmark data to the output file.
+bool add_benchmark_data(const unsigned object_count, const int width,
+                        const int height, const SimCamera &camera,
+                        const double seconds, const unsigned physics_steps) {
+  // Check if benchmark output file is empty.
+  std::ifstream file_test(BENCHMARK_OUTPUT_PATH);
+  const bool is_empty =
+      !(file_test.good() && file_test.peek() != std::char_traits<char>::eof());
+  file_test.close();
+
+  std::ofstream file(BENCHMARK_OUTPUT_PATH, std::ios::app);
+  if (!file) {
+    std::fprintf(stderr, "error: could not open %s for writing\n",
+                 BENCHMARK_OUTPUT_PATH);
+    return false;
+  }
+
+  // CSV header row.
+  if (is_empty) {
+    file << "version,object_count,window_width,window_height,camera_x,"
+            "camera_y,camera_zoom,warmup_frames,measured_frames,"
+            "elapsed_seconds,physics_steps,physics_steps_per_second,"
+            "average_fps,average_frame_ms,sim_width,sim_height,"
+            "object_radius\n";
+  }
+
+  // Write benchmark data.
+  file << BENCHMARK_VERSION_NAME << ',' << object_count << ',' << width << ','
+       << height << ',' << std::fixed << std::setprecision(6) << camera.x << ','
+       << camera.y << ',' << camera.zoom << ',' << BENCHMARK_WARMUP_FRAMES
+       << ',' << BENCHMARK_MEASURE_FRAMES << ',' << seconds << ','
+       << physics_steps << ',';
+  if (seconds > 0.0) {
+    file << (physics_steps / seconds) << ','
+         << (BENCHMARK_MEASURE_FRAMES / seconds) << ','
+         << (1000.0 * seconds / BENCHMARK_MEASURE_FRAMES);
+  } else {
+    file << "0,0,0";
+  }
+
+  file << ',' << SIM_WIDTH << ',' << SIM_HEIGHT << ',' << OBJECT_RADIUS << '\n';
+
+  return true;
+}
+
+// Prints program usage.
+void print_usage(const char *program) {
+  std::fprintf(stderr, "usage: %s [object_count] [--benchmark]\n", program);
+}
+
+// Parse arguments (object count and benchmark flag).
+bool parse_args(const int argc, char **argv, unsigned &object_count,
+                bool &do_benchmark) {
+  int arg = 1;
+  if (arg < argc && std::strncmp(argv[arg], "--", 2) != 0) {
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(argv[arg], &end, 10);
+    if (end == argv[arg] || *end != '\0' || parsed == 0 ||
+        parsed > std::numeric_limits<unsigned>::max()) {
+      std::fprintf(stderr, "error: invalid object count '%s'\n", argv[arg]);
+      print_usage(argv[0]);
+      return false;
+    }
+    object_count = (unsigned)parsed;
+    arg++;
+  }
+  if (arg < argc && std::strcmp(argv[arg], "--benchmark") == 0) {
+    do_benchmark = true;
+    arg++;
+  }
+  if (arg != argc) {
+    print_usage(argv[0]);
+    return false;
+  }
+
+  return true;
+}
+
+int main(int argc, char **argv) {
+  unsigned object_count = DEFAULT_OBJECT_COUNT;
+  bool do_benchmark = false;
+  if (!parse_args(argc, argv, object_count, do_benchmark))
+    return 1;
+
   // Initialize window and make it resizeable.
   SetConfigFlags(FLAG_WINDOW_RESIZABLE);
   InitWindow(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT, APPLICATION_NAME);
@@ -725,16 +830,57 @@ int main() {
   create_texture(target, INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT);
 
   // Create simulation state on the GPU.
-  SimState sim = create_simulation();
+  SimState sim = create_simulation(object_count);
 
   // State for each frame.
   SimCamera camera = setup_camera();
   Vector2 last_mouse_pos = GetMousePosition();
   double unsimulated_time = 0.0;
 
+  if (do_benchmark) {
+    // Keep benchmark conditions the same across all runs.
+    SetTargetFPS(0);
+    camera.x = 0.0f;
+    camera.y = 0.0f;
+  }
+
+  int benchmark_frame = 0;
+  bool benchmark_timing = false;
+  bool benchmark_done = false;
+  std::chrono::steady_clock::time_point benchmark_start;
+  double benchmark_seconds = 0.0;
+
   // Main window loop.
   while (!WindowShouldClose()) {
     frame(last_mouse_pos, camera, unsimulated_time, target, sim);
+
+    if (!do_benchmark)
+      continue;
+
+    benchmark_frame++;
+    if (!benchmark_timing && benchmark_frame >= BENCHMARK_WARMUP_FRAMES) {
+      check_cuda(cudaDeviceSynchronize());
+      benchmark_physics_steps = 0;
+      benchmark_start = std::chrono::steady_clock::now();
+      benchmark_timing = true;
+    } else if (benchmark_timing &&
+               benchmark_frame >=
+                   BENCHMARK_WARMUP_FRAMES + BENCHMARK_MEASURE_FRAMES) {
+      check_cuda(cudaDeviceSynchronize());
+      benchmark_seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        benchmark_start)
+              .count();
+      benchmark_done = true;
+      break;
+    }
+  }
+
+  int exit_code = 0;
+  if (do_benchmark && benchmark_done) {
+    if (!add_benchmark_data(object_count, GetScreenWidth(), GetScreenHeight(),
+                            camera, benchmark_seconds, benchmark_physics_steps))
+      exit_code = 1;
   }
 
   destroy_texture(target);
@@ -742,5 +888,5 @@ int main() {
 
   CloseWindow();
 
-  return 0;
+  return exit_code;
 }
