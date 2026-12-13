@@ -1,0 +1,9 @@
+folder: src
+run:
+  - [1000, --benchmark]
+  - [2000, --benchmark]
+  - [4000, --benchmark]
+  - [8000, --benchmark]
+  - [16000, --benchmark]
+  - [32000, --benchmark]
+  - [100000, --benchmark]
